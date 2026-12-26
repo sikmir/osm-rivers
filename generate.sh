@@ -115,14 +115,40 @@ def field($p): map(select(startswith($p)))[0][1:] // "";
 | map(select(.tags.type == "waterway"))
 | sort_by(.tags.name // "")
 | .[]
-| [.id, .tags.name, .tags."name:ru", .tags.destination, .tags.wikidata, .tags.wikipedia, .tags."gvr:code", .members]
+| [.id, .tags.name, .tags."name:ru", .tags.destination, .tags.wikidata, .tags.wikipedia, .tags."gvr:code", .members,
+   $lengths[0][.tags.wikidata // ""]]
 | @csv
 EOF
+
+fetch_lengths() {
+    local qids="$1" batch query
+    if [[ ! -s "${qids}" ]]; then echo "{}"; return; fi
+    split -l 500 "${qids}" "${qids}."
+    for batch in "${qids}".*; do
+        query="SELECT ?item (MAX(?amount) AS ?length) WHERE {
+  VALUES ?item { $(sed 's/^/wd:/' "${batch}" | tr '\n' ' ') }
+  ?item p:P2043 ?st .
+  ?st a wikibase:BestRank ; psn:P2043/wikibase:quantityAmount ?amount .
+} GROUP BY ?item"
+        curl -sS --fail --retry 5 -A "osm-rivers/1.0 (generate.sh)" \
+          -H "Accept: application/sparql-results+json" \
+          --data-urlencode "query=${query}" https://query.wikidata.org/sparql || exit 1
+    done | jq -s '
+      [.[].results.bindings[] | {
+        key: (.item.value | ltrimstr("http://www.wikidata.org/entity/")),
+        value: (.length.value | tonumber / 100 | round / 10)
+      }] | from_entries'
+}
 
 echo "Filter ${PBF}..."
 osmium tags-filter -O -o "${WORKDIR}/filtered.osm.pbf" "${PBF}" r/admin_level=4 r/waterway=river
 osmium tags-filter -O -o "${WORKDIR}/boundaries.osm.pbf" "${WORKDIR}/filtered.osm.pbf" r/admin_level=4
 osmium tags-filter -O -o "${WORKDIR}/rivers.osm.pbf" "${WORKDIR}/filtered.osm.pbf" r/waterway=river
+
+echo "Fetch river lengths from Wikidata..."
+osmium tags-filter -R -f opl,add_metadata=false -o - "${WORKDIR}/rivers.osm.pbf" r/waterway=river | \
+  grep -oE '[T,]wikidata=Q[0-9]+' | cut -d= -f2 | sort -u > "${WORKDIR}/qids.txt"
+fetch_lengths "${WORKDIR}/qids.txt" > "${WORKDIR}/lengths.json"
 
 echo "Generate rivers.pmtiles..."
 tilemaker --quiet --input "${WORKDIR}/rivers.osm.pbf" --output rivers.pmtiles \
@@ -146,9 +172,9 @@ for region in "${regions[@]}"; do
     fi
     echo "[${code}] Extract ${name}..."
     osmium extract -O -s complete_ways -p "${polygon}" -o "${WORKDIR}/${code}.osm.pbf" "${WORKDIR}/rivers.osm.pbf"
-    (echo "id,name,name:ru,destination,wikidata,wikipedia,gvr:code,members"; \
+    (echo "id,name,name:ru,destination,wikidata,wikipedia,gvr:code,members,length"; \
     osmium tags-filter -R -f opl,add_metadata=false -o - "${WORKDIR}/${code}.osm.pbf" r/waterway=river | \
-      jq -nrR "${OPL2CSV}") > "${code}.csv"
+      jq -nrR --slurpfile lengths "${WORKDIR}/lengths.json" "${OPL2CSV}") > "${code}.csv"
     csv2html -c -t "${name}" "${code}.csv" | \
       sed 's|<tr><td>\([0-9]\+\)</td>|<tr><td><a href="https://www.openstreetmap.org/relation/\1">\1</a></td>|g' | \
       sed 's|<td>Q\([0-9]\+\)</td>|<td><a href="https://www.wikidata.org/wiki/Q\1">Q\1</a></td>|g' | \
